@@ -1,0 +1,108 @@
+name: private-ai-box
+
+services:
+  # ── Local inference: LLM + embeddings, no data leaves the host ─────
+  ollama:
+    image: ollama/ollama:${OLLAMA_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      OLLAMA_KEEP_ALIVE: 24h
+    ports:
+      - "${OLLAMA_PORT:-11434}:11434"
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  # One-shot job: downloads the configured models into the ollama volume.
+  model-pull:
+    image: ollama/ollama:${OLLAMA_IMAGE_TAG:-latest}
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+      LLM_MODEL: ${LLM_MODEL:-llama3.2:3b}
+      EMBED_MODEL: ${EMBED_MODEL:-nomic-embed-text}
+      SKIP_LLM_PULL: ${SKIP_LLM_PULL:-0}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        if [ "$$SKIP_LLM_PULL" != "1" ]; then
+          echo ">>> pulling LLM $$LLM_MODEL"
+          ollama pull "$$LLM_MODEL"
+        fi
+        echo ">>> pulling embeddings $$EMBED_MODEL"
+        ollama pull "$$EMBED_MODEL"
+        echo ">>> models ready"
+    restart: "no"
+
+  # ── Vector store ───────────────────────────────────────────────────
+  qdrant:
+    image: qdrant/qdrant:latest
+    restart: unless-stopped
+    ports:
+      - "${QDRANT_PORT:-6333}:6333"
+    volumes:
+      - qdrant:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  # ── MCP server: RAG search + guarded access to a local CRM DB ──────
+  mcp-server:
+    build: ./mcp-server
+    restart: unless-stopped
+    environment:
+      OLLAMA_URL: http://ollama:11434
+      QDRANT_URL: http://qdrant:6333
+      EMBED_MODEL: ${EMBED_MODEL:-nomic-embed-text}
+      COLLECTION: ${QDRANT_COLLECTION:-knowledge}
+      CRM_DB: /app/data/crm.db
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: 8001
+    ports:
+      - "${MCP_PORT:-8001}:8001"
+    volumes:
+      - crm-data:/app/data
+    depends_on:
+      qdrant:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+
+  # ── Chat gateway: LLM ↔ MCP agent loop, SSE streaming ──────────────
+  gateway:
+    build: ./gateway
+    restart: unless-stopped
+    environment:
+      LLM_BACKEND: ollama
+      LLM_MODEL: ${LLM_MODEL:-llama3.2:3b}
+      OLLAMA_URL: http://ollama:11434
+      MCP_URL: http://mcp-server:8001/mcp
+      SYSTEM_PROMPT: ${SYSTEM_PROMPT:-You are a helpful enterprise assistant. Use the available tools to answer questions.}
+    ports:
+      - "${GATEWAY_PORT:-8000}:8000"
+    depends_on:
+      - mcp-server
+      - ollama
+
+  # ── Minimalist React + Tailwind chat UI ────────────────────────────
+  web:
+    build: ./web
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-3000}:80"
+    depends_on:
+      - gateway
+
+volumes:
+  ollama:
+  qdrant:
+  crm-data:
